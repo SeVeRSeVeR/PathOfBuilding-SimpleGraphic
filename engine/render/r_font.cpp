@@ -11,6 +11,7 @@
 #include <fstream>
 #include <string>
 #include <cmath>
+#include <unordered_map>
 
 // =======
 // Classes
@@ -34,12 +35,21 @@ struct f_fontHeight_s {
 	int		numGlyph;
 	f_glyph_s glyphs[128];
 	f_glyph_s defGlyph{0.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0};
+	std::unordered_map<char32_t, f_glyph_s> extra;
 
-	f_glyph_s const& Glyph(char ch) const {
-		if ((unsigned char)ch >= numGlyph) {
-			return defGlyph;
+	bool HasGlyph(char32_t cp) const {
+		return (cp < 128 && cp < (char32_t)numGlyph) || extra.count(cp) > 0;
+	}
+
+	f_glyph_s const& Glyph(char32_t cp) const {
+		if (cp < 128 && cp < (char32_t)numGlyph) {
+			return glyphs[cp];
 		}
-		return glyphs[(unsigned char)ch];
+		auto it = extra.find(cp);
+		if (it != extra.end()) {
+			return it->second;
+		}
+		return defGlyph;
 	}
 };
 
@@ -82,17 +92,35 @@ r_font_c::r_font_c(r_renderer_c* renderer, const char* fontName)
 			}
 			fh->numGlyph = 0;
 		}
-		else if (fh && sscanf(sub.c_str(), "GLYPH %u %u %u %d %d;", &x, &y, &w, &sl, &sr) == 5) {
+		else if (fh) {
 			// Add glyph
-			if (fh->numGlyph >= 128) continue;
-			f_glyph_s* glyph = &fh->glyphs[fh->numGlyph++];
-			glyph->tcLeft = (float)x / fh->tex->fileWidth;
-			glyph->tcRight = (float)(x + w) / fh->tex->fileWidth;
-			glyph->tcTop = (float)y / fh->tex->fileHeight;
-			glyph->tcBottom = (float)(y + fh->height) / fh->tex->fileHeight;
-			glyph->width = w;
-			glyph->spLeft = sl;
-			glyph->spRight = sr;
+			unsigned cp = 0;
+			int n = sscanf(sub.c_str(), "GLYPH %u %u %u %d %d %u;", &x, &y, &w, &sl, &sr, &cp);
+			if (n != 6) {
+				n = sscanf(sub.c_str(), "GLYPH %u %u %u %d %d;", &x, &y, &w, &sl, &sr);
+			}
+			if (n == 5 || n == 6) {
+				auto fillGlyph = [&](f_glyph_s* glyph) {
+					glyph->tcLeft = (float)x / fh->tex->fileWidth;
+					glyph->tcRight = (float)(x + w) / fh->tex->fileWidth;
+					glyph->tcTop = (float)y / fh->tex->fileHeight;
+					glyph->tcBottom = (float)(y + fh->height) / fh->tex->fileHeight;
+					glyph->width = w;
+					glyph->spLeft = sl;
+					glyph->spRight = sr;
+				};
+				if (n == 6) {
+					fh->extra[cp] = f_glyph_s{};
+					fillGlyph(&fh->extra[cp]);
+					if (cp < 128 && fh->numGlyph < 128) {
+						fillGlyph(&fh->glyphs[fh->numGlyph++]);
+					}
+				}
+				else {
+					if (fh->numGlyph >= 128) continue;
+					fillGlyph(&fh->glyphs[fh->numGlyph++]);
+				}
+			}
 		}
 	}
 
@@ -146,7 +174,7 @@ int r_font_c::StringWidthInternal(f_fontHeight_s* fh, std::u32string_view str, i
 	auto tofuFont = FindSmallerFontHeight(height, heightIdx, tofuSizeReduction);
 
 	auto measureCodepoint = [](f_fontHeight_s* glyphFh, char32_t cp) {
-		auto& glyph = glyphFh->Glyph((char)(unsigned char)cp);
+		auto& glyph = glyphFh->Glyph(cp);
 		return glyph.width + glyph.spLeft + glyph.spRight;
 	};
 
@@ -157,7 +185,7 @@ int r_font_c::StringWidthInternal(f_fontHeight_s* fh, std::u32string_view str, i
 		if (escLen) {
 			idx += escLen;
 		}
-		else if (ch >= (unsigned)fh->numGlyph) {
+		else if (!fh->HasGlyph(ch)) {
 			auto tofu = BuildTofuString(ch);
 			for (auto cp : tofu) {
 				width += measureCodepoint(tofuFont.fh, cp);
@@ -208,7 +236,7 @@ size_t r_font_c::StringCursorInternal(f_fontHeight_s* fh, std::u32string_view st
 	auto tofuFont = FindSmallerFontHeight(height, heightIdx, tofuSizeReduction);
 
 	auto measureCodepoint = [](f_fontHeight_s* glyphFh, char32_t cp) {
-		auto& glyph = glyphFh->Glyph((char)(unsigned char)cp);
+		auto& glyph = glyphFh->Glyph(cp);
 		return glyph.width + glyph.spLeft + glyph.spRight;
 	};
 
@@ -221,7 +249,7 @@ size_t r_font_c::StringCursorInternal(f_fontHeight_s* fh, std::u32string_view st
 		if (escLen) {
 			I += escLen;
 		}
-		else if (*I >= (unsigned)fh->numGlyph) {
+		else if (!fh->HasGlyph(*I)) {
 			auto tofu = BuildTofuString(*I);
 			for (auto cp : tofu) {
 				x += measureCodepoint(tofuFont.fh, cp);
@@ -376,7 +404,7 @@ void r_font_c::DrawTextLine(scp_t pos, int align, int height, col4_t col, std::u
 			curTex = fh->tex;
 			renderer->curLayer->Bind(fh->tex);
 		}
-		auto& glyph = fh->Glyph((char)(unsigned char)cp);
+		auto& glyph = fh->Glyph(cp);
 		x += glyph.spLeft * scale;
 		if (glyph.width) {
 			float w = glyph.width * scale;
@@ -398,7 +426,7 @@ void r_font_c::DrawTextLine(scp_t pos, int align, int height, col4_t col, std::u
 	for (auto tail = str; !tail.empty();) {
 		// Draw unprintable characters as tofu placeholders
 		auto ch = tail[0];
-		if (ch >= (unsigned)fh->numGlyph) {
+		if (!fh->HasGlyph(ch)) {
 			auto tofu = BuildTofuString(ch);
 			for (auto ch : tofu) {
 				drawCodepoint(tofuFont.fh, tofuFont.fh->height, 1.0f, tofuFont.yPad, ch);
